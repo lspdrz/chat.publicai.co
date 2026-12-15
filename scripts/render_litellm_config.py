@@ -45,33 +45,40 @@ def extract_config(rendered_manifest_text: str) -> dict:
 
 def patch_for_local_use(config: dict, api_key):
     """If a Public AI API key is set, redirect every OpenAI-compatible deployment
-    through the real public API; otherwise leave the real per-partner config
-    untouched. Only touches `litellm_params.model` values prefixed `openai/` —
-    non-OpenAI-protocol entries (e.g. `bedrock/...`, `auto_router/...`) have no
-    equivalent on api.publicai.co and must be left alone."""
+    through the real public API using public model names, keeping only the models
+    that API serves to this key. If the model list can't be fetched, every
+    `openai/` deployment is redirected and non-OpenAI entries are left alone.
+    Without a key the real per-partner config is untouched."""
     if not api_key or not api_key.strip():
         return config
     served = fetch_served_models(api_key)
     patched, seen = [], set()
     for entry in config.get("model_list", []):
         params = entry["litellm_params"]
-        if str(params.get("model", "")).startswith("openai/"):
-            name = entry["model_name"]
-            # Production routes one model group to several suppliers, each with its
-            # own upstream ID (e.g. `openai/swiss-ai/Apertus-v1.5-70B`,
-            # `openai/inference-apertus-v15-70b`). api.publicai.co only knows the
-            # public name, so send that instead.
-            if served is not None and name not in served:
-                continue  # not available to this key; don't offer a dead model
-            params["model"] = f"openai/{name}"
-            params["api_base"] = "https://api.publicai.co/v1"
-            params["api_key"] = "os.environ/PUBLICAI_API_KEY"
-            params.pop("ssl_verify", None)  # supplier-specific; public API has a valid cert
-            params.setdefault("extra_headers", {})["User-Agent"] = "public-ai-local/0.1"
-            key = (name, params["model"])
-            if key in seen:
-                continue  # supplier variants collapse to the same local deployment
-            seen.add(key)
+        name = entry["model_name"]
+        is_openai = str(params.get("model", "")).startswith("openai/")
+        if served is not None:
+            # Locally there are no supplier credentials, so a model only works if
+            # api.publicai.co serves it to this key (whatever its production route
+            # is: openai/, mistral/, bedrock/, ...). Drop the rest from the picker.
+            if name not in served:
+                continue
+        elif not is_openai:
+            patched.append(entry)  # lookup failed: leave non-OpenAI routes alone
+            continue
+        # Production routes one model group to several suppliers, each with its
+        # own upstream ID (e.g. `openai/swiss-ai/Apertus-v1.5-70B`,
+        # `openai/inference-apertus-v15-70b`). api.publicai.co only knows the
+        # public name, so send that instead.
+        params["model"] = f"openai/{name}"
+        params["api_base"] = "https://api.publicai.co/v1"
+        params["api_key"] = "os.environ/PUBLICAI_API_KEY"
+        params.pop("ssl_verify", None)  # supplier-specific; public API has a valid cert
+        params.setdefault("extra_headers", {})["User-Agent"] = "public-ai-local/0.1"
+        key = (name, params["model"])
+        if key in seen:
+            continue  # supplier variants collapse to the same local deployment
+        seen.add(key)
         patched.append(entry)
     config["model_list"] = patched
     return config
